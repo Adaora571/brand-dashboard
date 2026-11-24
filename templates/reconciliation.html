@@ -1258,7 +1258,9 @@ function renderFees() {
   const showStd = selectedCollection !== 'super-value';
   const showSV  = FEATURES.collections && selectedCollection !== 'excl-super-value';
   const split   = showStd && showSV;
-  const stdRate = feeInfo.type === 'per_gram' ? ('€' + Number(feeInfo.rate).toFixed(2) + '/g')
+  const tiers = feeInfo.puc_tiers;
+  const stdRate = tiers ? ('€' + Number(feeInfo.rate).toFixed(2) + '/g · from ' + tiers.from + ': €' + Number(tiers.below).toFixed(2) + ' / €' + Number(tiers.at_or_above).toFixed(2) + ' by PUC')
+    : feeInfo.type === 'per_gram' ? ('€' + Number(feeInfo.rate).toFixed(2) + '/g')
     : feeInfo.type === 'percentage' ? ((feeInfo.rate * 100).toFixed(2) + '%')
     : (feeInfo.label || '—');
   // Super Value rate actually charged in the shown periods (data-driven, so a
@@ -1282,21 +1284,24 @@ function renderFees() {
   if (showSV)  head += g('Super Value', svRate);
   const fixed = !!feeInfo.fixed_monthly;
   if (split)   head += `<th class="r" rowspan="2" style="vertical-align:bottom;">${fixed ? 'Calculated Fee' : 'Total Fee'}</th>`;
-  if (fixed)   head += `<th class="r" rowspan="2" style="vertical-align:bottom;">Fixed Fee<br><span style="font-weight:500;text-transform:none;">€${Number(feeInfo.fixed_monthly).toLocaleString()} / month</span></th>`;
+  const fixedEnds = fixed && !!feeInfo.fixed_until;
+  if (fixed)   head += `<th class="r" rowspan="2" style="vertical-align:bottom;">Fixed Fee<br><span style="font-weight:500;text-transform:none;">€${Number(feeInfo.fixed_monthly).toLocaleString()} / month${fixedEnds ? ' until ' + feeInfo.fixed_until : ''}</span></th>`;
+  if (fixedEnds) head += '<th class="r" rowspan="2" style="vertical-align:bottom;">Fee Charged</th>';
   head += '</tr><tr>' + (showStd ? sub : '') + (showSV ? sub : '') + '</tr>';
   document.getElementById('feeHead').innerHTML = head;
 
-  const t = { su:0, sr:0, sf:0, vu:0, vr:0, vf:0, fx:0 };
+  const t = { su:0, sr:0, sf:0, vu:0, vr:0, vf:0, fx:0, ch:0 };
   let body = '';
   currentFees.forEach(row => {
     const su = row.std_units ?? row.units ?? 0, sr = row.std_revenue ?? row.revenue ?? 0, sf = row.std_fee ?? row.fee ?? 0;
-    const vu = row.sv_units || 0, vr = row.sv_revenue || 0, vf = row.sv_fee || 0, fx = row.fee_fixed || 0;
-    t.su += su; t.sr += sr; t.sf += sf; t.vu += vu; t.vr += vr; t.vf += vf; t.fx += fx;
+    const vu = row.sv_units || 0, vr = row.sv_revenue || 0, vf = row.sv_fee || 0, fx = row.fee_fixed || 0, ch = row.fee || 0;
+    t.su += su; t.sr += sr; t.sf += sf; t.vu += vu; t.vr += vr; t.vf += vf; t.fx += fx; t.ch += ch;
     body += `<tr><td>${row.period || '—'}</td>`;
     if (showStd) body += `<td class="r">${formatNum(su)}</td><td class="r">${formatCurr(sr)}</td><td class="r">${formatCurr(sf)}</td>`;
     if (showSV)  body += `<td class="r">${formatNum(vu)}</td><td class="r">${formatCurr(vr)}</td><td class="r">${formatCurr(vf)}</td>`;
     if (split)   body += `<td class="r" style="font-weight:${fixed ? 400 : 600};">${formatCurr(sf + vf)}</td>`;
-    if (fixed)   body += `<td class="r" style="font-weight:600;">${formatCurr(fx)}</td>`;
+    if (fixed)   body += `<td class="r" style="font-weight:${fixedEnds ? 400 : 600};">${row.fee_fixed == null ? '—' : formatCurr(fx)}</td>`;
+    if (fixedEnds) body += `<td class="r" style="font-weight:600;">${formatCurr(ch)}</td>`;
     body += '</tr>';
   });
   document.getElementById('feeBody').innerHTML = body;
@@ -1305,7 +1310,8 @@ function renderFees() {
   if (showStd) foot += `<td class="r">${formatNum(t.su)}</td><td class="r">${formatCurr(t.sr)}</td><td class="r" style="color:#92400e;">${formatCurr(t.sf)}</td>`;
   if (showSV)  foot += `<td class="r">${formatNum(t.vu)}</td><td class="r">${formatCurr(t.vr)}</td><td class="r" style="color:#92400e;">${formatCurr(t.vf)}</td>`;
   if (split)   foot += `<td class="r" style="color:#92400e;" ${fixed ? '' : 'id="feeTotalAmt"'}>${formatCurr(t.sf + t.vf)}</td>`;
-  if (fixed)   foot += `<td class="r" style="color:#92400e;font-weight:700;" id="feeTotalAmt">${formatCurr(t.fx)}</td>`;
+  if (fixed)   foot += `<td class="r" style="color:#92400e;font-weight:700;" ${fixedEnds ? '' : 'id="feeTotalAmt"'}>${formatCurr(t.fx)}</td>`;
+  if (fixedEnds) foot += `<td class="r" style="color:#92400e;font-weight:700;" id="feeTotalAmt">${formatCurr(t.ch)}</td>`;
   foot += '</tr>';
   document.getElementById('feeFoot').innerHTML = foot;
 
@@ -1313,8 +1319,15 @@ function renderFees() {
   const alwNote = (allData.fee_allowances || []).map(a =>
     `${a.name}: ${kg(a.free_kg * 1000)} free bundle${a.gates_all ? (a.gate_exempt_sv ? ' (no standard kickback while it lasts; Super Value is charged)' : ' (no kickback on any product while it lasts)') : ''} — ${kg(a.used_before_g)} used before this period, `
     + `${kg(a.period_g)} in period (${kg(a.free_g)} free, ${kg(a.billable_g)} billed${(a.billable_sv_g || 0) > 0 ? (Math.abs(a.billable_sv_g - a.billable_g) < 1 ? ' — all Super Value' : ', of which ' + kg(a.billable_sv_g) + ' Super Value') : ''}), ${kg(a.remaining_g)} remaining.`).join(' ');
-  const fixedNote = fixed ? ` ${feeInfo.label || 'Fixed fee'}: the fixed amount is the fee (pro-rated by days for partial months); Standard and Super Value are calculated for comparison only.` : '';
-  document.getElementById('feeNote').textContent = fixedNote + (FEATURES.collections
+  const fixedNote = fixedEnds
+    ? ` Until ${feeInfo.fixed_until} the fixed €${Number(feeInfo.fixed_monthly).toLocaleString()}/month is the fee (pro-rated by days for partial months; calculated fee shown for comparison); after that the calculated fee is charged.`
+    : fixed ? ` ${feeInfo.label || 'Fixed fee'}: the fixed amount is the fee (pro-rated by days for partial months); Standard and Super Value are calculated for comparison only.` : '';
+  const unkG = allData.fee_puc_unknown_g || 0, unm = allData.fee_puc_unmatched || [];
+  const tierNote = tiers
+    ? ` From ${tiers.from}: €${Number(tiers.below).toFixed(2)}/g if the product's PUC on the order date is below €${Number(tiers.threshold).toFixed(2)}, €${Number(tiers.at_or_above).toFixed(2)}/g from €${Number(tiers.threshold).toFixed(2)} (Super Value included; PUC history from the procurement portal).`
+      + (unkG > 0 ? ` ⚠ ${kg(unkG)} sold with no known PUC — no fee calculated for them${unm.length ? ' (' + unm.slice(0, 5).join('; ') + (unm.length > 5 ? '; …' : '') + ')' : ''}. Add the PUC in the portal.` : '')
+    : '';
+  document.getElementById('feeNote').textContent = fixedNote + tierNote + (FEATURES.collections
     ? 'Fee base = flowers & extracts. Super Value flowers pay ' + svRate + ' (replacing the brand deal on those grams'
       + (hasOverrides ? '; a few products carry a different SV rate).' : ').')
     : '') + (alwNote ? ' Free allowance — ' + alwNote : '')

@@ -495,10 +495,16 @@ MANUFACTURER_FEES = {
     },
     "four20": {
         "type": "per_gram", "rate": 0.40,
-        "fixed_monthly": 44000,
-        "label": "€44,000 / month (fixed)", "desc": "Fixed €44,000 per month; the per-gram fee (€0.40/g, Super Value €0.20/g or the product's own kickback) is still calculated for comparison",
+        "fixed_monthly": 44000, "fixed_until": "2026-11-30",
+        # From 1 Dec 2026 (confirmed by Four 20, Jure 2026-11-24): €0.20/g if
+        # the product's PUC ON THE ORDER DATE is below €1.90, €0.40/g from
+        # €1.90 - all flowers & extracts, Super Value included; replaces the
+        # €0.40/g standard, the SV rate and the product kickbacks for Four 20.
+        "puc_tiers": {"from": "2026-12-01", "threshold": 1.90, "below": 0.20, "at_or_above": 0.40},
+        "label": "€0.20 / €0.40 per g by PUC (from Dec 2026)",
+        "desc": "Until 30 Nov 2026: fixed €44,000/month (per-gram fee calculated for comparison). From 1 Dec 2026: €0.20/g if the product's PUC on the order date is below €1.90, €0.40/g from €1.90 — all flowers & extracts, Super Value included",
         "effective_date": "2025-01-01",
-        "notes": "Fixed monthly amount per Adaora 2026-11-03 (= €132k/quarter in the Q4 Super Value sheet). Calculated fee shown alongside, never invoiced.",
+        "notes": "Fixed €44,000/month until 30 Nov 2026 (per Adaora 2026-11-03/24). From 1 Dec 2026 PUC tiers per Four 20's confirmation (Jure, Slack 2026-11-24); PUC history read from the procurement portal (/api/v1/puc-history).",
     },
     "aurora": {
         "type": "per_gram", "rate": 0.90,
@@ -833,6 +839,168 @@ def refresh_portal_terms() -> None:
         logger.warning("portal deal terms fetch failed: %s", exc)
 
 
+# ── PUC tiers (Four 20 from Dec 2026) ───────────────────────
+# The procurement portal holds every product's PUC with its full change
+# history (GET /api/v1/puc-history). A deal with "puc_tiers" charges per
+# gram by the PUC valid on the ORDER DATE, so a later PUC change never
+# rewrites a closed month. Products are matched by name to the names the
+# brand actually sold. A product without a known PUC is NOT guessed: its
+# grams carry no fee and are reported as a warning (puc_unknown_g).
+_puc_state: dict = {"items": None, "ok": False, "error": "", "fetched_at": None,
+                    "count": 0, "tiers": {}}
+
+
+def fetch_puc_history() -> None:
+    """GET /api/v1/puc-history from the portal (sync; run in a thread)."""
+    if not PORTAL_API_KEY:
+        _puc_state["error"] = "PORTAL_API_KEY not set"
+        return
+    import requests as _rq
+    try:
+        resp = _rq.get(f"{PORTAL_URL}/api/v1/puc-history",
+                       headers={"X-API-Key": PORTAL_API_KEY}, timeout=30)
+        resp.raise_for_status()
+        items = resp.json().get("items", [])
+        _puc_state.update(items=items, ok=True, error="", count=len(items),
+                          fetched_at=datetime.now(BERLIN_TZ).strftime("%Y-%m-%d %H:%M"))
+    except Exception as exc:
+        _puc_state["error"] = str(exc)[:200]
+        logger.warning("portal PUC history fetch failed: %s", exc)
+
+
+def _norm_name(x: str) -> str:
+    x = re.sub(r"\s*\|\s*nur rezept\s*$", "", (x or "").strip().lower())
+    return re.sub(r"\s+", " ", x)
+
+
+def _puc_segments(item: dict) -> list:
+    """[(from_date|None, to_date|None (exclusive), puc|None)] for one portal
+    product, from its PUC history."""
+    hist = [h for h in (item.get("history") or []) if h.get("effective_on")]
+    hist.sort(key=lambda h: h["effective_on"])
+    if not hist:
+        return [(None, None, item.get("puc"))]
+    segs = [(None, hist[0]["effective_on"], hist[0].get("old_puc"))]
+    for i, h in enumerate(hist):
+        nxt = hist[i + 1]["effective_on"] if i + 1 < len(hist) else None
+        segs.append((h["effective_on"], nxt, h.get("new_puc")))
+    return segs
+
+
+def _match_portal_item(sold: str, by_norm: dict, items: list):
+    n = _norm_name(sold)
+    if n in by_norm:
+        return by_norm[n]
+    best = None
+    for it in items:
+        pn = _norm_name(it.get("name"))
+        if pn and (n.startswith(pn) or pn.startswith(n)):
+            if best is None or len(pn) > len(_norm_name(best.get("name"))):
+                best = it
+    return best
+
+
+def _brand_where(slug: str, store: str = "nordleaf"):
+    mfg_where, mfg_p = mfg_clause(MANUFACTURER_BQ_NAMES.get(slug, slug))
+    _cfg = store_cfg(store)
+    if _cfg["shop_where"]:
+        mfg_where = f"({mfg_where}) {_cfg['shop_where']}"
+    _mfg_x = manufacturer_expr(store)
+    if _mfg_x != "oi.product_manufacturer_name":
+        mfg_where = mfg_where.replace("oi.product_manufacturer_name", _mfg_x)
+    return mfg_where, mfg_p
+
+
+async def refresh_puc_tiers() -> None:
+    """Rebuild the PUC-tier SQL of every deal with puc_tiers from the
+    portal's PUC history and the product names the brand sold."""
+    items = _puc_state.get("items")
+    for slug, fee in MANUFACTURER_FEES.items():
+        t = fee.get("puc_tiers")
+        if not t:
+            continue
+        if items is None:
+            continue        # never fetched: keep whatever we had (nothing = all unknown)
+        try:
+            mfg_where, mfg_p = _brand_where(slug)
+            _DS = store_cfg("nordleaf")["dataset"]
+            sql = f"""
+            SELECT DISTINCT oi.product_name AS name
+            FROM `{_DS}.order_items` oi
+            JOIN `{_DS}.orders` o ON oi.order_id = o.order_id
+            WHERE {mfg_where} {NET_ORDER_FILTER} AND {FEE_CAT_FILTER}
+              AND DATE(o.created_at, 'Europe/Berlin') >= LEAST(DATE(@tier_from),
+                  DATE_SUB(CURRENT_DATE('Europe/Berlin'), INTERVAL 60 DAY))
+            """
+            rows = await run_query_async(sql, mfg_p + [
+                bigquery.ScalarQueryParameter("tier_from", "DATE", t["from"])])
+        except Exception as exc:
+            logger.warning("PUC tier name lookup failed for %s: %s", slug, exc)
+            continue
+        by_norm = {_norm_name(it.get("name")): it for it in items}
+        thr, lo_r, hi_r = float(t["threshold"]), float(t["below"]), float(t["at_or_above"])
+        whens, unmatched, preview = [], [], []
+        for row in sorted(rows, key=lambda r: r["name"] or ""):
+            sold = row["name"] or ""
+            it = _match_portal_item(sold, by_norm, items)
+            puc_now = it.get("puc") if it else None
+            preview.append({"name": sold, "portal_name": it.get("name") if it else None,
+                            "puc_now": puc_now,
+                            "tier_now": (None if puc_now is None else (lo_r if puc_now < thr else hi_r))})
+            if not it:
+                unmatched.append(sold)
+                continue
+            any_rate = False
+            for lo, hi, puc in _puc_segments(it):
+                if puc is None:
+                    continue
+                if hi and hi <= t["from"]:
+                    continue        # segment ends before the tiers start
+                cond = f"LOWER(oi.product_name) = LOWER('{_sql_str(sold)}')"
+                if lo and lo > t["from"]:
+                    cond += f" AND DATE(o.created_at, 'Europe/Berlin') >= DATE('{lo}')"
+                if hi:
+                    cond += f" AND DATE(o.created_at, 'Europe/Berlin') < DATE('{hi}')"
+                whens.append(f"WHEN {cond} THEN {lo_r if float(puc) < thr else hi_r}")
+                any_rate = True
+            if not any_rate:
+                unmatched.append(sold)
+        expr = f"(CASE {' '.join(whens)} ELSE NULL END)" if whens else "CAST(NULL AS FLOAT64)"
+        new = {"sql": expr, "unmatched": unmatched, "preview": preview,
+               "built_at": datetime.now(BERLIN_TZ).strftime("%Y-%m-%d %H:%M")}
+        old = _puc_state["tiers"].get(slug)
+        if not old or old["sql"] != expr:
+            _portal_terms["version"] += 1      # new terms -> fresh cache keys
+        _puc_state["tiers"][slug] = new
+        logger.info("PUC tiers for %s: %d rules, %d unmatched", slug, len(whens), len(unmatched))
+
+
+def _slug_of_fee(fee_info: dict):
+    for k, v in MANUFACTURER_FEES.items():
+        if v is fee_info:
+            return k
+    return None
+
+
+def _tier_wrap(fee_info: dict, base_sql: str) -> str:
+    """From the tier start date use the PUC-tier rate, before it base_sql."""
+    t = (fee_info or {}).get("puc_tiers")
+    if not t:
+        return base_sql
+    st = _puc_state["tiers"].get(_slug_of_fee(fee_info))
+    expr = st["sql"] if st else "CAST(NULL AS FLOAT64)"
+    return (f"(CASE WHEN DATE(o.created_at, 'Europe/Berlin') >= DATE('{t['from']}') "
+            f"THEN {expr} ELSE {base_sql} END)")
+
+
+def puc_unknown_col(fee_info: dict, indent: str) -> str:
+    t = (fee_info or {}).get("puc_tiers")
+    if not t:
+        return f"{indent}0 AS puc_unknown_g"
+    return (f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} AND DATE(o.created_at, 'Europe/Berlin') >= DATE('{t['from']}') "
+            f"AND {_tier_wrap(fee_info, '0')} IS NULL THEN oi.quantity_after_cancellations ELSE 0 END) AS puc_unknown_g")
+
+
 def _sql_str(x: str) -> str:
     return x.replace("\\", "\\\\").replace("'", "''")
 
@@ -867,10 +1035,10 @@ def _std_rate_sql(fee_info: dict) -> str:
     base = float(fee_info.get("rate") or 0)
     sched = sorted(fee_info.get("rate_schedule") or [], key=lambda x: x["from"], reverse=True)
     if not sched:
-        return str(base)
+        return _tier_wrap(fee_info, str(base))
     whens = " ".join(f"WHEN DATE(o.created_at, 'Europe/Berlin') >= DATE('{x['from']}') THEN {float(x['rate'])}"
                      for x in sched)
-    return f"(CASE {whens} ELSE {base} END)"
+    return _tier_wrap(fee_info, f"(CASE {whens} ELSE {base} END)")
 
 
 def fee_split_cols(store: str, indent: str = "      ", fee_info: dict = None) -> str:
@@ -882,15 +1050,17 @@ def fee_split_cols(store: str, indent: str = "      ", fee_info: dict = None) ->
     if not has_sv:
         return (f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} THEN oi.quantity_after_cancellations ELSE 0 END) AS std_fee_volume_g,\n"
                 f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} THEN {net} ELSE 0 END) AS std_fee_net_revenue_eur,\n"
-                f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} THEN oi.quantity_after_cancellations * {_std_rate_sql(fee_info)} ELSE 0 END) AS std_fee_eur,\n"
-                f"{indent}0 AS sv_fee_volume_g, 0 AS sv_fee_net_revenue_eur, 0 AS sv_fee_eur")
+                f"{indent}COALESCE(SUM(CASE WHEN {FEE_CAT_FILTER} THEN oi.quantity_after_cancellations * {_std_rate_sql(fee_info)} ELSE 0 END), 0) AS std_fee_eur,\n"
+                f"{indent}0 AS sv_fee_volume_g, 0 AS sv_fee_net_revenue_eur, 0 AS sv_fee_eur,\n"
+                + puc_unknown_col(fee_info, indent))
     sv = SUPER_VALUE_FILTER_EXPR
     return (f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} AND NOT {sv} THEN oi.quantity_after_cancellations ELSE 0 END) AS std_fee_volume_g,\n"
             f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} AND NOT {sv} THEN {net} ELSE 0 END) AS std_fee_net_revenue_eur,\n"
-            f"{indent}SUM(CASE WHEN {FEE_CAT_FILTER} AND NOT {sv} THEN oi.quantity_after_cancellations * {_std_rate_sql(fee_info)} ELSE 0 END) AS std_fee_eur,\n"
+            f"{indent}COALESCE(SUM(CASE WHEN {FEE_CAT_FILTER} AND NOT {sv} THEN oi.quantity_after_cancellations * {_std_rate_sql(fee_info)} ELSE 0 END), 0) AS std_fee_eur,\n"
             f"{indent}SUM(CASE WHEN {sv} THEN oi.quantity_after_cancellations ELSE 0 END) AS sv_fee_volume_g,\n"
             f"{indent}SUM(CASE WHEN {sv} THEN {net} ELSE 0 END) AS sv_fee_net_revenue_eur,\n"
-            f"{indent}SUM(CASE WHEN {sv} THEN oi.quantity_after_cancellations * {_sv_rate_sql()} ELSE 0 END) AS sv_fee_eur")
+            f"{indent}COALESCE(SUM(CASE WHEN {sv} THEN oi.quantity_after_cancellations * {_tier_wrap(fee_info, _sv_rate_sql())} ELSE 0 END), 0) AS sv_fee_eur,\n"
+            + puc_unknown_col(fee_info, indent))
 
 
 def sv_units_col(store: str) -> str:
@@ -956,12 +1126,25 @@ def _months_between(start_date: str, end_date: str) -> list:
     return out
 
 
+def _fixed_end(fee_info: dict, end_date: str) -> str:
+    """end_date clamped to the deal's fixed_until (last day of the fixed fee)."""
+    until = (fee_info or {}).get("fixed_until")
+    if not until:
+        return end_date
+    if not end_date:
+        return until
+    return min(end_date, until)
+
+
 def fixed_fee_total(fee_info: dict, start_date: str, end_date: str) -> float | None:
     fixed = (fee_info or {}).get("fixed_monthly")
     if not fixed:
         return None
-    return sum(float(fixed) * _month_fraction(p, start_date, end_date)
-               for p in _months_between(start_date, end_date))
+    end = _fixed_end(fee_info, end_date)
+    if start_date and end and end < start_date:
+        return 0.0
+    return sum(float(fixed) * _month_fraction(p, start_date, end)
+               for p in _months_between(start_date, end))
 
 
 def _allowances(fee_info: dict) -> list:
@@ -1853,7 +2036,15 @@ async def _get_summary(mfg_name: str, slug: str, start_date: str = "", end_date:
     fee_calc = fee_amount
     fee_fixed = fixed_fee_total(fee, start_date, end_date)
     if fee_fixed is not None:
-        fee_amount = fee_fixed
+        if fee.get("fixed_until"):
+            # Fixed up to fixed_until, calculated after it: the period total
+            # is the sum of the monthly rows (each carries the right one).
+            tr = await _get_trends(mfg_name, slug, start_date, end_date, category, product_line,
+                                   start_time, end_time, store)
+            months = tr.get("data", [])
+            fee_amount = sum(float(x.get("fee_amount") or 0) for x in months)
+        else:
+            fee_amount = fee_fixed
 
     def safe_growth(curr, prev):
         if curr is None or prev is None or prev == 0:
@@ -1901,6 +2092,8 @@ async def _get_summary(mfg_name: str, slug: str, start_date: str = "", end_date:
         },
         "fee": {"amount": fee_amount, "standard": fee_std, "super_value": fee_sv,
                 "calculated": fee_calc, "fixed": fee_fixed, "fixed_monthly": fee.get("fixed_monthly"),
+                "puc_unknown_g": float(r.get("puc_unknown_g") or 0),
+                "puc_unmatched": (_puc_state["tiers"].get(slug) or {}).get("unmatched", []) if fee.get("puc_tiers") else [],
                 "std_volume_g": r.get("std_fee_volume_g", 0), "sv_volume_g": r.get("sv_fee_volume_g", 0),
                 "allowances": alw_detail},
         "comp": _comp_info,
@@ -1982,8 +2175,10 @@ async def _get_trends(mfg_name: str, slug: str, start_date: str = "", end_date: 
             r["fee_amount"], r["fee_std"], r["fee_sv"] = calc_fee_split(fee, r)
     for r in rows:
         r["fee_calc"] = r["fee_amount"]
-        if fee.get("fixed_monthly"):
-            r["fee_fixed"] = float(fee["fixed_monthly"]) * _month_fraction(r["period"], start_date, end_date)
+        until = fee.get("fixed_until")
+        if fee.get("fixed_monthly") and (not until or r["period"] <= until[:7]):
+            r["fee_fixed"] = float(fee["fixed_monthly"]) * _month_fraction(
+                r["period"], start_date, _fixed_end(fee, end_date))
             r["fee_amount"] = r["fee_fixed"]
 
     result = {"data": rows}
@@ -2574,7 +2769,14 @@ async def api_recon_portal_terms(request: Request, refresh: int = 0):
         raise HTTPException(status_code=403, detail="Not authenticated")
     if refresh:
         await asyncio.to_thread(refresh_portal_terms)
-    return {**_portal_terms, "portal_url": PORTAL_URL, "key_set": bool(PORTAL_API_KEY)}
+        await asyncio.to_thread(fetch_puc_history)
+        await refresh_puc_tiers()
+    puc = {k: _puc_state[k] for k in ("ok", "error", "fetched_at", "count")}
+    puc["tiers"] = {slug: {"from": MANUFACTURER_FEES[slug]["puc_tiers"]["from"],
+                           "built_at": st.get("built_at"), "unmatched": st.get("unmatched"),
+                           "preview": st.get("preview")}
+                    for slug, st in _puc_state["tiers"].items()}
+    return {**_portal_terms, "portal_url": PORTAL_URL, "key_set": bool(PORTAL_API_KEY), "puc": puc}
 
 
 @app.get("/api/recon/meta/manufacturers")
@@ -2861,6 +3063,7 @@ async def api_recon_combined(
             "sv_fee": r.get("fee_sv", 0),
             "fee_calc": r.get("fee_calc", r.get("fee_amount", 0)),
             "fee_fixed": r.get("fee_fixed"),
+            "puc_unknown_g": float(r.get("puc_unknown_g") or 0),
             "allowances": r.get("allowances", []),
         })
 
@@ -3029,6 +3232,8 @@ async def api_recon_combined(
         "growth": growth_out,
         "fee_detail": fee_detail,
         "fee_allowances": summary.get("fee", {}).get("allowances", []),
+        "fee_puc_unknown_g": summary.get("fee", {}).get("puc_unknown_g", 0),
+        "fee_puc_unmatched": summary.get("fee", {}).get("puc_unmatched", []),
         "category": cat_out,
         "origin": ori_out,
         "price_tier": pt_out,
@@ -3367,6 +3572,11 @@ def _default_range() -> tuple[str, str, str, str]:
 
 async def _warm_default_views():
     await asyncio.to_thread(refresh_portal_terms)
+    await asyncio.to_thread(fetch_puc_history)
+    try:
+        await refresh_puc_tiers()
+    except Exception as exc:
+        logger.warning("PUC tier rebuild failed: %s", exc)
     import requests as _rq
     port = os.environ.get("PORT", "10000")
     base = f"http://127.0.0.1:{port}"
