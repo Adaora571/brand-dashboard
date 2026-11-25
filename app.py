@@ -500,9 +500,12 @@ MANUFACTURER_FEES = {
         # the product's PUC ON THE ORDER DATE is €1.90 or below, €0.40/g above
         # €1.90 - all flowers & extracts, Super Value included; replaces the
         # €0.40/g standard, the SV rate and the product kickbacks for Four 20.
-        "puc_tiers": {"from": "2026-12-01", "threshold": 1.90, "below": 0.20, "at_or_above": 0.40},
+        # Extracts are EXCLUDED from 1 Dec: no kickback on them at all
+        # (Adaora 2026-11-25) - only flowers pay the PUC tiers.
+        "puc_tiers": {"from": "2026-12-01", "threshold": 1.90, "below": 0.20, "at_or_above": 0.40,
+                      "categories": ["flower"]},
         "label": "€0.20 / €0.40 per g by PUC (from Dec 2026)",
-        "desc": "Until 30 Nov 2026: fixed €44,000/month (per-gram fee calculated for comparison). From 1 Dec 2026: €0.20/g if the product's PUC on the order date is €1.90 or below, €0.40/g above €1.90 — all flowers & extracts, Super Value included",
+        "desc": "Until 30 Nov 2026: fixed €44,000/month (per-gram fee calculated for comparison). From 1 Dec 2026: flowers €0.20/g if the product's PUC on the order date is €1.90 or below, €0.40/g above €1.90 (Super Value included); extracts no kickback",
         "effective_date": "2025-01-01",
         "notes": "Fixed €44,000/month until 30 Nov 2026 (per Adaora 2026-11-03/24). From 1 Dec 2026 PUC tiers per Four 20's confirmation (Jure, Slack 2026-11-24); PUC history read from the procurement portal (/api/v1/puc-history).",
     },
@@ -929,6 +932,7 @@ async def refresh_puc_tiers() -> None:
             FROM `{_DS}.order_items` oi
             JOIN `{_DS}.orders` o ON oi.order_id = o.order_id
             WHERE {mfg_where} {NET_ORDER_FILTER} AND {FEE_CAT_FILTER}
+              {("AND (" + CATEGORY_EXPR + ") IN (" + ", ".join(repr(c) for c in t["categories"]) + ")") if t.get("categories") else ""}
               AND DATE(o.created_at, 'Europe/Berlin') >= LEAST(DATE(@tier_from),
                   DATE_SUB(CURRENT_DATE('Europe/Berlin'), INTERVAL 60 DAY))
             """
@@ -989,6 +993,11 @@ def _tier_wrap(fee_info: dict, base_sql: str) -> str:
         return base_sql
     st = _puc_state["tiers"].get(_slug_of_fee(fee_info))
     expr = st["sql"] if st else "CAST(NULL AS FLOAT64)"
+    cats = t.get("categories")
+    if cats:
+        # categories outside the tiers pay nothing from the start date
+        cat_list = ", ".join(f"'{c}'" for c in cats)
+        expr = f"(CASE WHEN ({CATEGORY_EXPR}) IN ({cat_list}) THEN {expr} ELSE 0 END)"
     return (f"(CASE WHEN DATE(o.created_at, 'Europe/Berlin') >= DATE('{t['from']}') "
             f"THEN {expr} ELSE {base_sql} END)")
 
