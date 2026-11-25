@@ -497,12 +497,12 @@ MANUFACTURER_FEES = {
         "type": "per_gram", "rate": 0.40,
         "fixed_monthly": 44000, "fixed_until": "2026-11-30",
         # From 1 Dec 2026 (confirmed by Four 20, Jure 2026-11-24): €0.20/g if
-        # the product's PUC ON THE ORDER DATE is below €1.90, €0.40/g from
+        # the product's PUC ON THE ORDER DATE is €1.90 or below, €0.40/g above
         # €1.90 - all flowers & extracts, Super Value included; replaces the
         # €0.40/g standard, the SV rate and the product kickbacks for Four 20.
         "puc_tiers": {"from": "2026-12-01", "threshold": 1.90, "below": 0.20, "at_or_above": 0.40},
         "label": "€0.20 / €0.40 per g by PUC (from Dec 2026)",
-        "desc": "Until 30 Nov 2026: fixed €44,000/month (per-gram fee calculated for comparison). From 1 Dec 2026: €0.20/g if the product's PUC on the order date is below €1.90, €0.40/g from €1.90 — all flowers & extracts, Super Value included",
+        "desc": "Until 30 Nov 2026: fixed €44,000/month (per-gram fee calculated for comparison). From 1 Dec 2026: €0.20/g if the product's PUC on the order date is €1.90 or below, €0.40/g above €1.90 — all flowers & extracts, Super Value included",
         "effective_date": "2025-01-01",
         "notes": "Fixed €44,000/month until 30 Nov 2026 (per Adaora 2026-11-03/24). From 1 Dec 2026 PUC tiers per Four 20's confirmation (Jure, Slack 2026-11-24); PUC history read from the procurement portal (/api/v1/puc-history).",
     },
@@ -946,7 +946,7 @@ async def refresh_puc_tiers() -> None:
             puc_now = it.get("puc") if it else None
             preview.append({"name": sold, "portal_name": it.get("name") if it else None,
                             "puc_now": puc_now,
-                            "tier_now": (None if puc_now is None else (lo_r if puc_now < thr else hi_r))})
+                            "tier_now": (None if puc_now is None else (lo_r if puc_now <= thr else hi_r))})
             if not it:
                 unmatched.append(sold)
                 continue
@@ -961,7 +961,7 @@ async def refresh_puc_tiers() -> None:
                     cond += f" AND DATE(o.created_at, 'Europe/Berlin') >= DATE('{lo}')"
                 if hi:
                     cond += f" AND DATE(o.created_at, 'Europe/Berlin') < DATE('{hi}')"
-                whens.append(f"WHEN {cond} THEN {lo_r if float(puc) < thr else hi_r}")
+                whens.append(f"WHEN {cond} THEN {lo_r if float(puc) <= thr else hi_r}")
                 any_rate = True
             if not any_rate:
                 unmatched.append(sold)

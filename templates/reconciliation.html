@@ -1324,7 +1324,7 @@ function renderFees() {
     : fixed ? ` ${feeInfo.label || 'Fixed fee'}: the fixed amount is the fee (pro-rated by days for partial months); Standard and Super Value are calculated for comparison only.` : '';
   const unkG = allData.fee_puc_unknown_g || 0, unm = allData.fee_puc_unmatched || [];
   const tierNote = tiers
-    ? ` From ${tiers.from}: €${Number(tiers.below).toFixed(2)}/g if the product's PUC on the order date is below €${Number(tiers.threshold).toFixed(2)}, €${Number(tiers.at_or_above).toFixed(2)}/g from €${Number(tiers.threshold).toFixed(2)} (Super Value included; PUC history from the procurement portal).`
+    ? ` From ${tiers.from}: €${Number(tiers.below).toFixed(2)}/g if the product's PUC on the order date is €${Number(tiers.threshold).toFixed(2)} or below, €${Number(tiers.at_or_above).toFixed(2)}/g above €${Number(tiers.threshold).toFixed(2)} (Super Value included; PUC history from the procurement portal).`
       + (unkG > 0 ? ` ⚠ ${kg(unkG)} sold with no known PUC — no fee calculated for them${unm.length ? ' (' + unm.slice(0, 5).join('; ') + (unm.length > 5 ? '; …' : '') + ')' : ''}. Add the PUC in the portal.` : '')
     : '';
   document.getElementById('feeNote').textContent = fixedNote + tierNote + (FEATURES.collections
