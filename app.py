@@ -597,6 +597,9 @@ MANUFACTURER_FEES = {
 # ★ QUARTERLY VOLUME TARGETS (kg) — Easy to update each quarter
 # Keys are "YYYY-QN" (e.g. "2026-Q1"). Values map slug → target_kg.
 # Only brands with targets need entries; missing = no target.
+# A quarter with NO entry uses the previous quarter's targets (Adaora,
+# 2026-11-29: "use the same as the previous quarter whenever i don't provide
+# any") - see quarterly_targets_filled().
 # ============================================================
 QUARTERLY_TARGETS = {
     "2026-Q1": {
@@ -615,6 +618,30 @@ QUARTERLY_TARGETS = {
     },
 }
 # ============================================================
+
+
+def quarterly_targets_filled() -> dict:
+    """QUARTERLY_TARGETS with every missing quarter filled from the previous
+    one, from the first defined quarter up to 4 quarters after today."""
+    if not QUARTERLY_TARGETS:
+        return {}
+    def parse(k):
+        y, q = k.split("-Q")
+        return int(y), int(q)
+    y, q = min(parse(k) for k in QUARTERLY_TARGETS)
+    today = datetime.now(BERLIN_TZ).date()
+    end_y, end_q = today.year + 1, (today.month - 1) // 3 + 1
+    out, last, last_key = {}, None, None
+    while (y, q) <= (end_y, end_q):
+        k = f"{y}-Q{q}"
+        if k in QUARTERLY_TARGETS:
+            last, last_key = QUARTERLY_TARGETS[k], k
+            out[k] = dict(last)
+        elif last is not None:
+            out[k] = {**last, "_carried_from": last_key}
+        y, q = (y + 1, 1) if q == 4 else (y, q + 1)
+    return out
+
 
 def verify_password(slug: str, password: str) -> bool:
     """Check password using constant-time comparison."""
@@ -2720,7 +2747,7 @@ def _render_sales_page(request: Request, store: str):
         "fees": MANUFACTURER_FEES,
         "sv_fee": {"rate": SUPER_VALUE_FEE_RATE, "overrides": SUPER_VALUE_FEE_OVERRIDES,
                    "portal": {k: _portal_terms[k] for k in ("ok", "count", "fetched_at", "error")}},
-        "quarterly_targets": QUARTERLY_TARGETS,
+        "quarterly_targets": quarterly_targets_filled(),
         "store": store,
         "store_label": cfg["label"],
         "features": cfg["features"],
