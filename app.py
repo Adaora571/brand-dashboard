@@ -577,9 +577,10 @@ MANUFACTURER_FEES = {
     },
     "novacana": {
         "type": "per_gram", "rate": 0.30,
-        "label": "€0.30 / g", "desc": "Per-gram fee; Novacana's own \"Nova\" strains: first 100 kg free, then €0.30/g (Super Value €0.20/g)",
+        "label": "€0.30 / g (own Nova strains only)", "desc": "Kickback only on Novacana's own \"Nova\" strains: first 100 kg free, then €0.30/g (Super Value €0.20/g); third-party products attributed to Novacana carry no kickback",
         "effective_date": "2026-01-01",
-        "notes": "100 kg one-time free on Novacana's own strains only (brand = Novacana AND product name starts with \"Nova\"), counted from their first sale. Third-party products attributed to Novacana (Remexian, Kineo, Aleph Amber, vapes, ...) have no free allowance. Per Adaora 2026-11-03.",
+        "notes": "100 kg one-time free on Novacana's own strains only (brand = Novacana AND product name starts with \"Nova\"), counted from their first sale. Third-party products attributed to Novacana (Remexian, Kineo, Aleph Amber, Nice, vapes, ...) carry NO kickback at all (Adaora 2026-12-14; until then they were charged €0.30/g / SV €0.20/g).",
+        "charge_only_buckets": True,
         "allowances": [
             {"name": "Nova strains", "free_kg": 100,
              "scope_sql": "(LOWER(oi.product_brand_name) = 'novacana' AND LOWER(oi.product_name) LIKE 'nova %')"},
@@ -1407,6 +1408,13 @@ def apply_allowances(fee_info: dict, r: dict, used: list) -> tuple[float, float,
     # the normal rates from the first gram.
     other_std_fee = float(r.get("std_fee_eur") or 0)
     other_sv_fee = float(r.get("sv_fee_eur") or 0)
+    if fee_info.get("charge_only_buckets"):
+        # Only products inside a bucket carry a kickback at all (Novacana:
+        # its own Nova strains); everything else attributed to the brand is
+        # free. Setting "other" to the buckets' own fees makes the remainder
+        # computed below exactly zero.
+        other_std_fee = sum(float(r.get(f"alw{i}_std_fee") or 0) for i in range(len(alw)))
+        other_sv_fee = sum(float(r.get(f"alw{i}_sv_fee") or 0) for i in range(len(alw)))
     for i, a in enumerate(alw):
         other_std_fee -= float(r.get(f"alw{i}_std_fee") or 0)
         other_sv_fee -= float(r.get(f"alw{i}_sv_fee") or 0)
