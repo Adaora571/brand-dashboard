@@ -532,6 +532,31 @@
 </div>
 </div><!-- /feeSection -->
 
+<!-- QUARTER OUTLOOK (All Brands only, fees + targets stores) -->
+<div id="outlookSection" style="display:none;">
+<div class="section-title"><span class="num">★</span> Quarter Outlook <span id="outlookQ" style="font-weight:500;color:#64748b;font-size:12px;margin-left:6px;"></span></div>
+<div class="card" style="overflow-x:auto;">
+  <table class="fee-table" id="outlookTable">
+    <thead>
+      <tr>
+        <th style="cursor:pointer;" onclick="sortOutlook('name')">Brand ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('so_far_kg')">So far (kg) ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_kg')">Projected (kg) ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('target_kg')">Q Target (kg) ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_pct')">Projected % of Target ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('fee_to_date')">Earned so far ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_fee')">Projected Earnings ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('at_target_fee')">Earnings at Target ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('eur_per_g')">€ per Extra Gram ▼</th>
+      </tr>
+    </thead>
+    <tbody id="outlookBody"><tr><td colspan="9" style="color:#64748b;">Loading…</td></tr></tbody>
+    <tfoot id="outlookFoot"></tfoot>
+  </table>
+  <div id="outlookNote" style="font-size:11px;color:#64748b;margin-top:6px;"></div>
+</div>
+</div>
+
 <!-- MANUFACTURER SUMMARY (All Brands only) -->
 <div id="mfrSection" style="display:none;">
 <div class="section-title"><span class="num">★</span> Manufacturer Summary</div>
@@ -1148,6 +1173,64 @@ async function loadAll() {
   }
 }
 
+// ── Quarter outlook ───────────────────────────────────────
+let outlookData = null, outlookLoading = false, outlookSort = 'eur_per_g', outlookDir = -1;
+async function loadOutlook() {
+  if (!(FEATURES.fees && FEATURES.targets) || outlookLoading) return;
+  outlookLoading = true;
+  try {
+    const r = await fetch(`/api/recon/outlook?store=${encodeURIComponent(STORE)}`);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    outlookData = await r.json();
+  } catch (e) {
+    document.getElementById('outlookBody').innerHTML = `<tr><td colspan="9" style="color:#b91c1c;">Outlook could not be loaded (${e.message}).</td></tr>`;
+  }
+  outlookLoading = false;
+  renderOutlook();
+}
+function sortOutlook(col) {
+  if (outlookSort === col) outlookDir *= -1; else { outlookSort = col; outlookDir = -1; }
+  renderOutlook();
+}
+function renderOutlook() {
+  const sec = document.getElementById('outlookSection');
+  if (!(FEATURES.fees && FEATURES.targets) || selectedBrands.size === 1) { sec.style.display = 'none'; return; }
+  sec.style.display = '';
+  if (!outlookData) { loadOutlook(); return; }
+  const o = outlookData, rows = [...(o.rows || [])];
+  const fmtD = d => { const p = d.split('-'); return `${+p[2]} ${['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+p[1]-1]}`; };
+  document.getElementById('outlookQ').textContent = o.quarter ? `${o.quarter.replace('-', ' ')} · data to ${fmtD(o.data_to)} · day ${o.days_elapsed} of ${o.days_total}` : '';
+  rows.sort((a, b) => {
+    const va = a[outlookSort], vb = b[outlookSort];
+    if (outlookSort === 'name') return outlookDir * -String(va).localeCompare(String(vb));
+    return outlookDir * ((va ?? -Infinity) - (vb ?? -Infinity));
+  });
+  const kg = v => v == null ? '—' : Math.round(v).toLocaleString('en-US');
+  const eur = v => v == null ? '—' : '€' + Math.round(v).toLocaleString('en-US');
+  const t = { so: 0, pr: 0, tg: 0, ef: 0, pf: 0 };
+  let body = '';
+  for (const r of rows) {
+    t.so += r.so_far_kg || 0; t.pr += r.projected_kg || 0; t.tg += r.target_kg || 0; t.ef += r.fee_to_date || 0; t.pf += r.projected_fee || 0;
+    const pct = r.projected_pct;
+    const pctColor = pct == null ? '' : (pct >= 100 ? '#15803d' : pct >= 85 ? '#b45309' : '#b91c1c');
+    const atT = r.target_reached ? '<span style="color:#15803d;">reached</span>'
+      : (r.target_kg ? eur(r.at_target_fee) + (r.needed_kg_per_day != null ? `<div style="font-size:10px;color:#64748b;">needs ${r.needed_kg_per_day.toFixed(1)} kg/day</div>` : '') : '—');
+    const perG = r.fixed_monthly ? `€0.00<div style="font-size:10px;color:#64748b;">fixed €${Number(r.fixed_monthly).toLocaleString('en-US')}/month</div>`
+      : '€' + Number(r.eur_per_g || 0).toFixed(2);
+    body += `<tr><td>${r.name}</td><td class="r">${kg(r.so_far_kg)}</td><td class="r">${kg(r.projected_kg)}</td>`
+      + `<td class="r">${r.target_kg ? kg(r.target_kg) : '—'}</td>`
+      + `<td class="r" style="font-weight:600;color:${pctColor};">${pct == null ? '—' : Math.round(pct) + '%'}</td>`
+      + `<td class="r">${eur(r.fee_to_date)}</td><td class="r" style="font-weight:600;">${eur(r.projected_fee)}</td>`
+      + `<td class="r">${atT}</td><td class="r" style="font-weight:600;">${perG}</td></tr>`;
+  }
+  document.getElementById('outlookBody').innerHTML = body || '<tr><td colspan="9">No brands.</td></tr>';
+  document.getElementById('outlookFoot').innerHTML = `<tr><td style="font-weight:700;">Total</td><td class="r">${kg(t.so)}</td><td class="r">${kg(t.pr)}</td><td class="r">${kg(t.tg)}</td><td class="r"></td><td class="r" style="color:#92400e;">${eur(t.ef)}</td><td class="r" style="color:#92400e;font-weight:700;">${eur(t.pf)}</td><td></td><td></td></tr>`;
+  document.getElementById('outlookNote').textContent =
+    'Always the current quarter, independent of the date filter above. Projected = quarter-to-date volume at the same daily pace until quarter end (volume = all net units, as for targets). '
+    + 'Earnings use the real fee rules (Super Value, portal kickbacks, PUC tiers, free allowances, fixed fees). € per extra gram = the fee per gram over the last 28 days under the brand\'s current deal; '
+    + '€0 for brands on a fixed monthly fee, because more volume does not change what they pay. Earnings at target = earned so far + the grams still needed to reach the target at that rate.';
+}
+
 function render() {
   if (!allData.kpi) return;
 
@@ -1156,6 +1239,7 @@ function render() {
   renderFees();
   renderProducts();
   renderManufacturerTable();
+  renderOutlook();
   renderCharts();
   renderPatientCharts();
 }

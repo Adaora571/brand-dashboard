@@ -643,6 +643,137 @@ def quarterly_targets_filled() -> dict:
     return out
 
 
+# ── Quarter outlook: where each brand lands + what an extra gram earns ──
+# (Jure 2026-12: "where we'll land" + "a short ranking of commitments - where
+# do we earn more if we hit the targets / how much for each incremental g".)
+# Targets are pure volume commitments: earnings depend only on grams sold
+# (Adaora 2026-12-14), so:
+#   projected volume  = quarter-to-date volume / days elapsed x days in quarter
+#   projected fee     = fee earned so far + fixed fee for the rest of the
+#                       quarter (if any) + remaining fee grams x € per gram
+#   € per extra gram  = the fee per fee-eligible gram over the last 28 days,
+#                       calculated with ALL current rules (SV, portal
+#                       kickbacks, PUC tiers, free allowances), but never
+#                       before the brand's current deal started; €0 while a
+#                       fixed monthly fee applies (volume doesn't change it)
+# Data runs to yesterday (today is still incomplete).
+def _quarter_bounds(d: date) -> tuple[date, date]:
+    qs = date(d.year, ((d.month - 1) // 3) * 3 + 1, 1)
+    nm, ny = qs.month + 3, qs.year
+    if nm > 12:
+        nm, ny = nm - 12, ny + 1
+    return qs, date(ny, nm, 1) - timedelta(days=1)
+
+
+def _deal_regime_start(fee: dict, today: date):
+    """Start of the deal currently in force (so the €/gram is not mixed with
+    an older deal), or None."""
+    c = []
+    if fee.get("fixed_until") and date.fromisoformat(fee["fixed_until"]) < today:
+        c.append(date.fromisoformat(fee["fixed_until"]) + timedelta(days=1))
+    t = fee.get("puc_tiers")
+    if t and date.fromisoformat(t["from"]) <= today:
+        c.append(date.fromisoformat(t["from"]))
+    for x in fee.get("rate_schedule") or []:
+        if date.fromisoformat(x["from"]) <= today:
+            c.append(date.fromisoformat(x["from"]))
+    return max(c) if c else None
+
+
+def _fixed_active_on(fee: dict, d: date) -> bool:
+    if not fee.get("fixed_monthly"):
+        return False
+    u = fee.get("fixed_until")
+    return (not u) or d <= date.fromisoformat(u)
+
+
+async def _get_outlook(store: str = "nordleaf") -> dict:
+    today = datetime.now(BERLIN_TZ).date()
+    qs, qe = _quarter_bounds(today)
+    asof = max(qs, today - timedelta(days=1))
+    qkey = f"{qs.year}-Q{(qs.month - 1) // 3 + 1}"
+    ck = cache_key("outlook", q=qkey, asof=str(asof), store=store)
+    cached = cache_get(ck)
+    if cached:
+        return cached
+    targets = quarterly_targets_filled().get(qkey, {})
+    elapsed = (asof - qs).days + 1
+    total = (qe - qs).days + 1
+    rem_days = (qe - asof).days
+    rem_start = asof + timedelta(days=1)
+    slugs = [x for x in MANUFACTURER_BQ_NAMES if x in MANUFACTURER_FEES and x != "dunbar"]
+
+    async def one(slug):
+        fee = MANUFACTURER_FEES[slug]
+        mfg = MANUFACTURER_BQ_NAMES[slug]
+        regime = _deal_regime_start(fee, today)
+        win_start = asof - timedelta(days=27)
+        if regime and regime > win_start:
+            win_start = min(regime, asof)
+        q_sum, w_sum = await asyncio.gather(
+            _get_summary(mfg, slug, str(qs), str(asof), store=store),
+            _get_summary(mfg, slug, str(win_start), str(asof), store=store))
+        qc, qf, wf = q_sum.get("current", {}), q_sum.get("fee", {}), w_sum.get("fee", {})
+        vol_g = float(qc.get("sales_volume_g") or 0)
+        fee_g = float(qf.get("std_volume_g") or 0) + float(qf.get("sv_volume_g") or 0)
+        fee_to_date = float(qf.get("amount") or 0)
+        w_g = float(wf.get("std_volume_g") or 0) + float(wf.get("sv_volume_g") or 0)
+        w_calc = wf.get("calculated")
+        w_calc = float(w_calc if w_calc is not None else (wf.get("amount") or 0))
+        nominal = float(fee.get("rate") or 0) if fee.get("type") == "per_gram" else 0.0
+        m_calc = (w_calc / w_g) if w_g else nominal       # € per fee gram under the current rules
+        fixed_now = _fixed_active_on(fee, today)
+        eur_per_g = 0.0 if fixed_now else m_calc
+
+        fixed_rem = (fixed_fee_total(fee, str(rem_start), str(qe)) or 0.0) if rem_days > 0 else 0.0
+        if fee.get("fixed_monthly"):
+            u = fee.get("fixed_until")
+            if not u:
+                calc_days = 0
+            else:
+                cf = max(rem_start, date.fromisoformat(u) + timedelta(days=1))
+                calc_days = max(0, (qe - cf).days + 1)
+        else:
+            calc_days = rem_days
+        pace_vol = vol_g / elapsed if elapsed else 0.0
+        pace_fee_g = fee_g / elapsed if elapsed else 0.0
+        proj_vol = vol_g + pace_vol * rem_days
+        proj_fee = fee_to_date + fixed_rem + pace_fee_g * calc_days * m_calc
+
+        t_kg = targets.get(slug)
+        row = {"slug": slug, "name": get_display_name(slug),
+               "so_far_kg": vol_g / 1000, "projected_kg": proj_vol / 1000,
+               "target_kg": t_kg, "projected_pct": (proj_vol / (t_kg * 1000) * 100) if t_kg else None,
+               "fee_to_date": fee_to_date, "projected_fee": proj_fee,
+               "eur_per_g": eur_per_g, "fixed_monthly": fee.get("fixed_monthly") if fixed_now else None,
+               "rate_basis_from": str(win_start), "at_target_fee": None, "target_reached": False,
+               "needed_kg_per_day": None}
+        if t_kg:
+            t_g = t_kg * 1000
+            if vol_g >= t_g:
+                row["target_reached"] = True
+            else:
+                extra = t_g - vol_g
+                fee_share = (fee_g / vol_g) if vol_g else 1.0
+                calc_share = (calc_days / rem_days) if rem_days else 0.0
+                row["at_target_fee"] = fee_to_date + fixed_rem + extra * fee_share * calc_share * m_calc
+                row["needed_kg_per_day"] = (extra / rem_days / 1000) if rem_days else None
+        return row
+
+    results = await asyncio.gather(*(one(x) for x in slugs), return_exceptions=True)
+    rows = []
+    for x, r in zip(slugs, results):
+        if isinstance(r, Exception):
+            logger.warning("outlook failed for %s: %s", x, r)
+            continue
+        rows.append(r)
+    rows.sort(key=lambda r: (r["eur_per_g"] or 0), reverse=True)
+    out = {"quarter": qkey, "quarter_start": str(qs), "quarter_end": str(qe), "data_to": str(asof),
+           "days_elapsed": elapsed, "days_total": total, "rows": rows}
+    cache_set(ck, out)
+    return out
+
+
 def verify_password(slug: str, password: str) -> bool:
     """Check password using constant-time comparison."""
     expected = MANUFACTURER_PASSWORDS.get(slug)
@@ -2797,6 +2928,17 @@ async def recon_logout(request: Request):
 # ============================================================
 # SALES DASHBOARD — store metadata endpoints
 # ============================================================
+@app.get("/api/recon/outlook")
+async def api_recon_outlook(request: Request, store: str = "nordleaf"):
+    """Quarter outlook per brand (sales dashboard only)."""
+    if not _recon_authed(request):
+        raise HTTPException(status_code=403, detail="Not authenticated")
+    store = store if store in STORES else "nordleaf"
+    if not (store_cfg(store)["features"].get("fees") and store_cfg(store)["features"].get("targets")):
+        return {"rows": []}
+    return await _get_outlook(store)
+
+
 @app.get("/api/recon/meta/portal-terms")
 async def api_recon_portal_terms(request: Request, refresh: int = 0):
     """Product kickback rules currently overlaid from the procurement portal
@@ -3634,6 +3776,10 @@ async def _warm_default_views():
             logger.warning("cache warm request failed: %s (%s)", u, exc)
     logger.info("cache warm cycle done (%d views)", len(urls))
     await _warm_brand_dashboards()
+    try:
+        await _get_outlook()
+    except Exception as exc:
+        logger.warning("outlook warm failed: %s", exc)
 
 
 def _brand_default_range() -> tuple[str, str, str, str]:
