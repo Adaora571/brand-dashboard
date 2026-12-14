@@ -540,8 +540,8 @@
     <thead>
       <tr>
         <th style="cursor:pointer;" onclick="sortOutlook('name')">Brand ▼</th>
-        <th class="r" style="cursor:pointer;" onclick="sortOutlook('so_far_kg')">So far (kg) ▼</th>
-        <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_kg')">Projected (kg) ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('so_far_kg')">Flowers so far (kg) ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_kg')">Flowers projected (kg) ▼</th>
         <th class="r" style="cursor:pointer;" onclick="sortOutlook('target_kg')">Q Target (kg) ▼</th>
         <th class="r" style="cursor:pointer;" onclick="sortOutlook('projected_pct')">Projected % of Target ▼</th>
         <th class="r" style="cursor:pointer;" onclick="sortOutlook('fee_to_date')">Earned so far ▼</th>
@@ -571,7 +571,7 @@
         <th class="r" style="cursor:pointer;" onclick="sortMfrTable('net_revenue_eur')">Net Revenue € ▼</th>
         <th class="r">% of Total Revenue</th>
         <th class="r" style="cursor:pointer;" onclick="sortMfrTable('_target_kg')">Q Target (kg) ▼</th>
-        <th class="r" style="cursor:pointer;" onclick="sortMfrTable('_pct_achieved')">% Achieved ▼</th>
+        <th class="r" style="cursor:pointer;" onclick="sortMfrTable('_pct_achieved')" title="Flowers sold vs the quarterly target, pro-rated to the selected dates">% Achieved (flowers) ▼</th>
       </tr>
     </thead>
     <tbody id="mfrBody"></tbody>
@@ -1226,7 +1226,7 @@ function renderOutlook() {
   document.getElementById('outlookBody').innerHTML = body || '<tr><td colspan="9">No brands.</td></tr>';
   document.getElementById('outlookFoot').innerHTML = `<tr><td style="font-weight:700;">Total</td><td class="r">${kg(t.so)}</td><td class="r">${kg(t.pr)}</td><td class="r">${kg(t.tg)}</td><td class="r"></td><td class="r" style="color:#92400e;">${eur(t.ef)}</td><td class="r" style="color:#92400e;font-weight:700;">${eur(t.pf)}</td><td></td><td></td></tr>`;
   document.getElementById('outlookNote').textContent =
-    'Always the current quarter, independent of the date filter above. Projected = quarter-to-date volume at the same daily pace until quarter end (volume = all net units, as for targets). '
+    'Always the current quarter, independent of the date filter above. Volume = net flower grams sold on NordLeaf (the brand commitments are flower commitments; Grüne Blüte is not counted). Projected = that volume at the same daily pace until quarter end. '
     + 'Earnings use the real fee rules (Super Value, portal kickbacks, PUC tiers, free allowances, fixed fees). € per extra gram = the fee per gram over the last 28 days under the brand\'s current deal; '
     + '€0 for brands on a fixed monthly fee, because more volume does not change what they pay. Earnings at target = earned so far + the grams still needed to reach the target at that rate.';
 }
@@ -1978,7 +1978,7 @@ function renderManufacturerTable() {
   // Enrich rows with computed target fields for sorting
   const enriched = mfrs.map(r => {
     const target = r.slug ? getProRatedTarget(r.slug, startStr, endStr) : null;
-    const volumeKg = (r.volume_units || 0) / 1000;
+    const volumeKg = (r.flower_units ?? r.volume_units ?? 0) / 1000;  // targets = flower commitments
     const pctAchieved = target ? (volumeKg / target * 100) : null;
     return { ...r, _target_kg: target, _pct_achieved: pctAchieved, sv_units: r.sv_units || 0, _std_units: (r.volume_units || 0) - (r.sv_units || 0) };
   });
@@ -2011,7 +2011,7 @@ function renderManufacturerTable() {
   tbody.innerHTML = sorted.map(r => {
     const pct = totalRev ? (r.net_revenue_eur / totalRev * 100).toFixed(1) : '0.0';
     const target = r._target_kg;
-    const volumeKg = (r.volume_units || 0) / 1000;
+    const volumeKg = (r.flower_units ?? r.volume_units ?? 0) / 1000;  // targets = flower commitments
     let targetCell, achievedCell;
 
     if (target !== null) {

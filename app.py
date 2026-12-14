@@ -688,6 +688,31 @@ def _fixed_active_on(fee: dict, d: date) -> bool:
     return (not u) or d <= date.fromisoformat(u)
 
 
+async def _flower_volume_g(slug: str, start: str, end: str, store: str = "nordleaf") -> float:
+    """Net flower grams sold for a brand in [start, end] - the measure the
+    brand commitments use (Adaora 2026-12-14: targets = flowers only,
+    NordLeaf only)."""
+    ck = cache_key("flower_vol", slug=slug, s=start, e=end, store=store)
+    cached = cache_get(ck)
+    if cached is not None:
+        return cached
+    mfg_where, mfg_p = _brand_where(slug, store)
+    _DS = store_cfg(store)["dataset"]
+    sql = f"""
+    SELECT SUM(oi.quantity_after_cancellations) AS g
+    FROM `{_DS}.order_items` oi
+    JOIN `{_DS}.orders` o ON oi.order_id = o.order_id
+    WHERE {mfg_where} {NET_ORDER_FILTER} AND ({CATEGORY_EXPR}) = 'flower'
+      AND DATE(o.created_at, 'Europe/Berlin') BETWEEN DATE(@fv_s) AND DATE(@fv_e)
+    """
+    rows = await run_query_async(sql, mfg_p + [
+        bigquery.ScalarQueryParameter("fv_s", "DATE", start),
+        bigquery.ScalarQueryParameter("fv_e", "DATE", end)])
+    g = float((rows[0].get("g") if rows else 0) or 0)
+    cache_set(ck, g)
+    return g
+
+
 async def _get_outlook(store: str = "nordleaf") -> dict:
     today = datetime.now(BERLIN_TZ).date()
     qs, qe = _quarter_bounds(today)
@@ -711,11 +736,12 @@ async def _get_outlook(store: str = "nordleaf") -> dict:
         win_start = asof - timedelta(days=27)
         if regime and regime > win_start:
             win_start = min(regime, asof)
-        q_sum, w_sum = await asyncio.gather(
+        q_sum, w_sum, flower_g = await asyncio.gather(
             _get_summary(mfg, slug, str(qs), str(asof), store=store),
-            _get_summary(mfg, slug, str(win_start), str(asof), store=store))
+            _get_summary(mfg, slug, str(win_start), str(asof), store=store),
+            _flower_volume_g(slug, str(qs), str(asof), store))
         qc, qf, wf = q_sum.get("current", {}), q_sum.get("fee", {}), w_sum.get("fee", {})
-        vol_g = float(qc.get("sales_volume_g") or 0)
+        vol_g = flower_g          # targets are flower commitments
         fee_g = float(qf.get("std_volume_g") or 0) + float(qf.get("sv_volume_g") or 0)
         fee_to_date = float(qf.get("amount") or 0)
         w_g = float(wf.get("std_volume_g") or 0) + float(wf.get("sv_volume_g") or 0)
@@ -755,7 +781,7 @@ async def _get_outlook(store: str = "nordleaf") -> dict:
                 row["target_reached"] = True
             else:
                 extra = t_g - vol_g
-                fee_share = (fee_g / vol_g) if vol_g else 1.0
+                fee_share = 1.0       # the missing grams are flowers, all fee-eligible
                 calc_share = (calc_days / rem_days) if rem_days else 0.0
                 row["at_target_fee"] = fee_to_date + fixed_rem + extra * fee_share * calc_share * m_calc
                 row["needed_kg_per_day"] = (extra / rem_days / 1000) if rem_days else None
@@ -2575,6 +2601,7 @@ async def _get_breakdowns(mfg_name: str, slug: str, start_date: str = "", end_da
     mfr_sql = f"""
     SELECT COALESCE({_mfg_x}, 'Unknown') AS manufacturer,
       SUM(oi.quantity_after_cancellations) AS volume_units,
+      SUM(CASE WHEN ({CATEGORY_EXPR}) = 'flower' THEN oi.quantity_after_cancellations ELSE 0 END) AS flower_units,
       {sv_units_col(store)},
       (SUM(oi.total_price_after_cancellations_and_discounts_including_vat_eur) - COALESCE(SUM(oi.vat_amount_after_cancellations_eur),0)) AS net_revenue_eur
     FROM `{_DS}.order_items` oi
@@ -3281,6 +3308,7 @@ async def api_recon_combined(
         key = slug or r["manufacturer"]  # group by slug if mapped, else by raw name
         if key in _mfr_merged:
             _mfr_merged[key]["volume_units"] += r.get("volume_units", 0) or 0
+            _mfr_merged[key]["flower_units"] += r.get("flower_units", 0) or 0
             _mfr_merged[key]["sv_units"] += r.get("sv_units", 0) or 0
             _mfr_merged[key]["net_revenue_eur"] += r.get("net_revenue_eur", 0) or 0
         else:
@@ -3290,6 +3318,7 @@ async def api_recon_combined(
                 "manufacturer": display_name,
                 "slug": slug,
                 "volume_units": r.get("volume_units", 0) or 0,
+                "flower_units": r.get("flower_units", 0) or 0,
                 "sv_units": r.get("sv_units", 0) or 0,
                 "net_revenue_eur": r.get("net_revenue_eur", 0) or 0,
             }
@@ -3306,7 +3335,7 @@ async def api_recon_combined(
                 display_name = BRAND_CONFIG.get(ms_slug, {}).get("name", ms_slug)
                 _mfr_merged[ms_slug] = {
                     "manufacturer": display_name, "slug": ms_slug,
-                    "volume_units": 0, "sv_units": 0, "net_revenue_eur": 0,
+                    "volume_units": 0, "flower_units": 0, "sv_units": 0, "net_revenue_eur": 0,
                 }
             absorbed_mfrs = ms_cfg.get("manufacturers", [])
             # Build OR conditions for the extra (non-manufacturer-redirect) rules
@@ -3336,6 +3365,7 @@ async def api_recon_combined(
                 sup_sql = f"""
                 SELECT COALESCE(oi.product_manufacturer_name, 'Unknown') AS source_mfr,
                   SUM(oi.quantity_after_cancellations) AS volume_units,
+                  SUM(CASE WHEN ({CATEGORY_EXPR}) = 'flower' THEN oi.quantity_after_cancellations ELSE 0 END) AS flower_units,
                   {sv_units_col(store)},
                   (SUM(oi.total_price_after_cancellations_and_discounts_including_vat_eur)
                    - COALESCE(SUM(oi.vat_amount_after_cancellations_eur),0)
@@ -3352,10 +3382,12 @@ async def api_recon_combined(
                 ] + _dp
                 for sr in await run_query_async(sup_sql, sup_params):
                     vol = sr.get("volume_units", 0) or 0
+                    flw = sr.get("flower_units", 0) or 0
                     svu = sr.get("sv_units", 0) or 0
                     rev = sr.get("net_revenue_eur", 0) or 0
                     # Add to composite row
                     _mfr_merged[ms_slug]["volume_units"] += vol
+                    _mfr_merged[ms_slug]["flower_units"] += flw
                     _mfr_merged[ms_slug]["sv_units"] += svu
                     _mfr_merged[ms_slug]["net_revenue_eur"] += rev
                     # Subtract from source manufacturer row to avoid double-counting
@@ -3363,6 +3395,7 @@ async def api_recon_combined(
                     src_key = bq_to_slug.get(src, "") or src
                     if src_key in _mfr_merged and src_key != ms_slug:
                         _mfr_merged[src_key]["volume_units"] -= vol
+                        _mfr_merged[src_key]["flower_units"] -= flw
                         _mfr_merged[src_key]["sv_units"] -= svu
                         _mfr_merged[src_key]["net_revenue_eur"] -= rev
 
